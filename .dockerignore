@@ -1,0 +1,13 @@
+.env
+.env.*
+venv/
+.venv/
+.git/
+.github/
+__pycache__/
+*.py[cod]
+.DS_Store
+build/
+dist/
+meta_errors.jsonl
+DEVOPS_G12_FAKE_POSTING/

@@ -1,5 +1,6 @@
 
 import os
+import re
 import sys
 import json
 import time
@@ -9,10 +10,11 @@ import logging
 import tempfile
 import threading
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 from dotenv import load_dotenv
-from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
@@ -315,6 +317,82 @@ def publish_feed_album(photo_ids, caption=None):
 
 
 # ==================================================
+# FACEBOOK VIDEO (FEED & STORY)
+# ==================================================
+
+def publish_feed_video(video_path, caption=None):
+    """Publish a video to the Facebook Page Feed."""
+    data = {}
+    if caption:
+        data["description"] = caption
+
+    with open(video_path, "rb") as video:
+        result = meta_post(
+            f"{FACEBOOK_PAGE_ID}/videos",
+            data=data,
+            files={
+                "source": video
+            }
+        )
+
+    video_id = result.get("id")
+    if not video_id:
+        raise RuntimeError(
+            f"FB Video Feed : identifiant absent. Réponse : {result}"
+        )
+
+    logger.info("Facebook Video Feed published: %s", video_id)
+    return video_id
+
+
+def publish_facebook_video_story(video_path):
+    """Upload and publish a Facebook Page Video Story (3-phase API)."""
+    start_res = meta_post(
+        f"{FACEBOOK_PAGE_ID}/video_stories",
+        data={"upload_phase": "start"},
+    )
+    video_id = start_res.get("video_id")
+    upload_url = start_res.get("upload_url")
+    if not video_id or not upload_url:
+        raise RuntimeError(
+            f"FB Video Story start échoué. Réponse : {start_res}"
+        )
+
+    file_size = os.path.getsize(video_path)
+    with _meta_lock:
+        _wait_meta_pacing()
+        with open(video_path, "rb") as video:
+            upload_resp = requests.post(
+                upload_url,
+                headers={
+                    "Authorization": f"OAuth {FACEBOOK_PAGE_ACCESS_TOKEN}",
+                    "offset": "0",
+                    "file_size": str(file_size),
+                },
+                data=video,
+                timeout=max(TIMEOUT, 180),
+            )
+
+    if not upload_resp.ok:
+        raise RuntimeError(
+            f"FB Video Story upload échoué : "
+            f"HTTP {upload_resp.status_code} {upload_resp.text[:500]}"
+        )
+
+    finish_res = meta_post(
+        f"{FACEBOOK_PAGE_ID}/video_stories",
+        data={
+            "video_id": video_id,
+            "upload_phase": "finish",
+        },
+    )
+
+    story_id = finish_res.get("post_id") or finish_res.get("id") or video_id
+    logger.info("Facebook Video Story published: %s", story_id)
+    return story_id
+
+
+# ==================================================
 # FACEBOOK STORY - UPLOAD
 # ==================================================
 
@@ -461,29 +539,109 @@ def publish_instagram_story(image_url):
     return story_id
 
 
-def _create_ig_carousel_item(image_url):
+def publish_instagram_video_feed(video_url, caption=None):
+    """Publish a video as an Instagram Reel (Feed)."""
+    data = {
+        "media_type": "REELS",
+        "video_url": video_url,
+    }
+    if caption:
+        data["caption"] = caption
+
+    container = meta_post(
+        f"{INSTAGRAM_ACCOUNT_ID}/media",
+        data=data,
+    )
+    creation_id = container.get("id")
+    if not creation_id:
+        raise RuntimeError(
+            f"IG Reel container ID absent. Réponse : {container}"
+        )
+
+    _wait_for_ig_container(creation_id, max_attempts=36, delay=5)
+
+    published = meta_post(
+        f"{INSTAGRAM_ACCOUNT_ID}/media_publish",
+        data={"creation_id": creation_id},
+    )
+    media_id = published.get("id")
+    if not media_id:
+        raise RuntimeError(
+            f"IG Reel media ID absent. Réponse : {published}"
+        )
+
+    logger.info("Instagram Reel published: %s", media_id)
+    return media_id
+
+
+def publish_instagram_video_story(video_url):
+    """Publish a video as an Instagram Story."""
     container = meta_post(
         f"{INSTAGRAM_ACCOUNT_ID}/media",
         data={
-            "image_url": image_url,
+            "media_type": "STORIES",
+            "video_url": video_url,
+        },
+    )
+    creation_id = container.get("id")
+    if not creation_id:
+        raise RuntimeError(
+            f"IG Video Story container ID absent. Réponse : {container}"
+        )
+
+    _wait_for_ig_container(creation_id, max_attempts=36, delay=5)
+
+    published = meta_post(
+        f"{INSTAGRAM_ACCOUNT_ID}/media_publish",
+        data={"creation_id": creation_id},
+    )
+    story_id = published.get("id")
+    if not story_id:
+        raise RuntimeError(
+            f"IG Video Story media ID absent. Réponse : {published}"
+        )
+
+    logger.info("Instagram Video Story published: %s", story_id)
+    return story_id
+
+
+def _create_ig_carousel_item(media_url, is_video=False):
+    if is_video:
+        data = {
+            "media_type": "VIDEO",
+            "video_url": media_url,
             "is_carousel_item": "true",
         }
+        max_attempts, delay = 36, 5
+    else:
+        data = {
+            "image_url": media_url,
+            "is_carousel_item": "true",
+        }
+        max_attempts, delay = 10, 2
+
+    container = meta_post(
+        f"{INSTAGRAM_ACCOUNT_ID}/media",
+        data=data
     )
     creation_id = container.get("id")
     if not creation_id:
         raise RuntimeError(
             f"IG carousel item ID absent. Réponse : {container}"
         )
-    _wait_for_ig_container(creation_id)
+    _wait_for_ig_container(creation_id, max_attempts=max_attempts, delay=delay)
     return creation_id
 
 
-def publish_instagram_carousel(image_urls, caption=None):
-    """Publish up to 10 images as a single Instagram Carousel post."""
-    child_ids = [
-        _create_ig_carousel_item(url)
-        for url in image_urls[:10]
-    ]
+def publish_instagram_carousel(media_items, caption=None):
+    """Publish up to 10 images/videos as a single Instagram Carousel post."""
+    child_ids = []
+    for item in media_items[:10]:
+        if isinstance(item, tuple):
+            url, is_video = item
+        else:
+            url, is_video = item, False
+        child_ids.append(_create_ig_carousel_item(url, is_video=is_video))
 
     data = {
         "media_type": "CAROUSEL",
@@ -549,11 +707,13 @@ async def start(
 
     await update.message.reply_text(
         "🚀 Social Publisher V1 actif !\n\n"
-        "Envoie une photo pour publier automatiquement :\n"
+        "Envoie une ou plusieurs photos ou vidéos pour publier sur :\n"
         "📘 Facebook Feed\n"
         "📱 Facebook Story\n"
         "📸 Instagram Feed\n"
-        "📲 Instagram Story"
+        "📲 Instagram Story\n\n"
+        "📝 Tu peux ajouter un texte en légende du média "
+        "ou l'envoyer par message juste après."
     )
 
 
@@ -566,6 +726,7 @@ _publish_lock = None
 _media_groups = {}
 _media_group_tasks = {}
 _pending_batches = {}
+_active_caption_batch = {}
 _retry_tasks = {}
 
 
@@ -623,16 +784,258 @@ def prepare_feed_image(src_path):
         return _save_temp_jpeg(canvas), True
 
 
-def prepare_story_image(src_path):
-    """Keep original if already ~9:16, else pad to 1080x1920."""
+def _load_story_font(size):
+    """Load a bold sans-serif TrueType font, falling back to Pillow default."""
+    candidates = (
+        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/Library/Fonts/Arial Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "C:/Windows/Fonts/arialbd.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+    )
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
+_EMOJI_RE = re.compile(
+    "(?:"
+    "[\U0001F1E6-\U0001F1FF]{2}"  # Regional indicator flags
+    "|[#*0-9]\ufe0f?\u20e3"       # Keycaps
+    "|(?:[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF\u203C\u2049\u2122\u2139\u2194-\u2199\u21A9-\u21AA\u24C2\u25AA-\u25AB\u25B6\u25C0\u25FB-\u25FE\u2934-\u2935\u3030\u303D\u3297\u3299]"
+    "[\U0001F3FB-\U0001F3FF]?\ufe0f?"
+    "(?:\u200d[\U0001F300-\U0001FAFF\u2600-\u27BF\u2300-\u23FF\u2B00-\u2BFF][\U0001F3FB-\U0001F3FF]?\ufe0f?)*)"
+    ")"
+)
+
+
+def _load_story_emoji_font():
+    """Load a color emoji font (sbix/CBDT) at a valid native strike size."""
+    candidates = (
+        ("/System/Library/Fonts/Apple Color Emoji.ttc", 96),
+        ("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", 109),
+        ("C:/Windows/Fonts/seguiemj.ttf", 96),
+    )
+    for path, strike_size in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=strike_size), strike_size
+            except OSError:
+                continue
+    return None, 0
+
+
+def _split_text_and_emojis(text):
+    """Split text into [(is_emoji, segment), ...] preserving order."""
+    parts = []
+    pos = 0
+    for match in _EMOJI_RE.finditer(text):
+        start, end = match.span()
+        if start > pos:
+            parts.append((False, text[pos:start]))
+        parts.append((True, match.group(0)))
+        pos = end
+    if pos < len(text):
+        parts.append((False, text[pos:]))
+    return parts
+
+
+def _render_emoji_glyph(emoji_str, target_px, emoji_font, strike_size):
+    """Render one emoji sequence in color and scale it to target_px height."""
+    if not emoji_font:
+        return None
+    pad = max(16, strike_size // 4)
+    canvas_w = strike_size * 2 + pad * 2
+    canvas_h = strike_size + pad * 2
+    img = Image.new("RGBA", (canvas_w, canvas_h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    try:
+        d.text((pad, pad), emoji_str, font=emoji_font, embedded_color=True)
+    except Exception:
+        return None
+    bbox = img.getbbox()
+    if not bbox:
+        return None
+    glyph = img.crop(bbox)
+    ratio = target_px / max(1, glyph.height)
+    new_w = max(1, int(round(glyph.width * ratio)))
+    new_h = max(1, int(round(target_px)))
+    return glyph.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+
+def _measure_mixed_line(draw, line, font, emoji_size, emoji_font, strike_size, emoji_cache):
+    """Return total pixel width of a line containing both text and color emojis."""
+    if not line:
+        return 0
+    total_w = 0
+    for is_emoji, seg in _split_text_and_emojis(line):
+        if is_emoji and emoji_font:
+            cache_key = (seg, emoji_size)
+            if cache_key not in emoji_cache:
+                emoji_cache[cache_key] = _render_emoji_glyph(
+                    seg, emoji_size, emoji_font, strike_size
+                )
+            glyph = emoji_cache[cache_key]
+            if glyph is not None:
+                total_w += glyph.width + max(2, emoji_size // 14)
+                continue
+        bbox = draw.textbbox((0, 0), seg, font=font)
+        total_w += max(0, int(bbox[2] - bbox[0]))
+    return total_w
+
+
+def _draw_mixed_line(overlay, draw, start_x, top_y, line, font, line_height, emoji_size, emoji_font, strike_size, emoji_cache):
+    """Draw a line with normal white text and full-color emoji glyphs."""
+    x = start_x
+    text_bbox = draw.textbbox((0, 0), "Ay", font=font)
+    text_h = text_bbox[3] - text_bbox[1]
+    text_y = top_y + (line_height - text_h) // 2 - text_bbox[1]
+    emoji_gap = max(2, emoji_size // 14)
+
+    for is_emoji, seg in _split_text_and_emojis(line):
+        if is_emoji and emoji_font:
+            cache_key = (seg, emoji_size)
+            if cache_key not in emoji_cache:
+                emoji_cache[cache_key] = _render_emoji_glyph(
+                    seg, emoji_size, emoji_font, strike_size
+                )
+            glyph = emoji_cache[cache_key]
+            if glyph is not None:
+                ey = top_y + (line_height - glyph.height) // 2
+                overlay.alpha_composite(glyph, (int(x), int(ey)))
+                x += glyph.width + emoji_gap
+                continue
+        draw.text((x, text_y), seg, font=font, fill=(0, 0, 0, 255))
+        bbox = draw.textbbox((0, 0), seg, font=font)
+        x += max(0, int(bbox[2] - bbox[0]))
+
+
+def _wrap_story_text(draw, text, font, max_width, emoji_size, emoji_font, strike_size, emoji_cache):
+    """Wrap text (preserving explicit newlines) so each line fits max_width."""
+    lines = []
+    for paragraph in text.splitlines():
+        paragraph = paragraph.strip()
+        if not paragraph:
+            lines.append("")
+            continue
+        words = paragraph.split()
+        current = words[0]
+        for word in words[1:]:
+            candidate = f"{current} {word}"
+            cand_w = _measure_mixed_line(
+                draw, candidate, font, emoji_size, emoji_font, strike_size, emoji_cache
+            )
+            if cand_w <= max_width:
+                current = candidate
+            else:
+                lines.append(current)
+                current = word
+        lines.append(current)
+    return lines
+
+
+def _draw_story_text_overlay(img, text):
+    """Render readable black text + color emojis inside a rounded white banner."""
+    clean_text = (text or "").strip()
+    if not clean_text:
+        return img
+
+    base = img.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    emoji_font, strike_size = _load_story_emoji_font()
+    emoji_cache = {}
+
+    scale = base.width / 1080.0
+    margin_x = int(70 * scale)
+    pad_x = int(38 * scale)
+    pad_y = int(28 * scale)
+    max_text_width = max(200, base.width - 2 * (margin_x + pad_x))
+
+    chosen_font = None
+    chosen_emoji_size = 0
+    chosen_lines = []
+    chosen_line_height = 0
+    for base_size in (54, 46, 40, 34, 28):
+        font_px = max(16, int(base_size * scale))
+        emoji_px = max(16, int(font_px * 1.05))
+        font = _load_story_font(font_px)
+        lines = _wrap_story_text(
+            draw, clean_text, font, max_text_width,
+            emoji_px, emoji_font, strike_size, emoji_cache,
+        )
+        line_height = int(max(18, base_size * scale) * 1.32)
+        total_h = len(lines) * line_height + 2 * pad_y
+        chosen_font = font
+        chosen_emoji_size = emoji_px
+        chosen_lines = lines
+        chosen_line_height = line_height
+        if total_h <= int(base.height * 0.34):
+            break
+
+    line_widths = [
+        _measure_mixed_line(
+            draw, ln, chosen_font, chosen_emoji_size,
+            emoji_font, strike_size, emoji_cache,
+        )
+        for ln in chosen_lines
+    ]
+    box_w = min(
+        base.width - 2 * margin_x,
+        max(line_widths, default=0) + 2 * pad_x,
+    )
+    box_h = len(chosen_lines) * chosen_line_height + 2 * pad_y
+
+    box_x0 = (base.width - box_w) // 2
+    box_y0 = int(base.height * 0.085)  # Safe area below IG/FB Story header bar
+    box_x1 = box_x0 + box_w
+    box_y1 = box_y0 + box_h
+
+    radius = int(28 * scale)
+    draw.rounded_rectangle(
+        (box_x0, box_y0, box_x1, box_y1),
+        radius=radius,
+        fill=(255, 255, 255, 255),
+    )
+
+    y = box_y0 + pad_y
+    for ln, lw in zip(chosen_lines, line_widths):
+        if ln:
+            x = (base.width - lw) // 2
+            _draw_mixed_line(
+                overlay, draw, x, y, ln, chosen_font,
+                chosen_line_height, chosen_emoji_size,
+                emoji_font, strike_size, emoji_cache,
+            )
+        y += chosen_line_height
+
+    return Image.alpha_composite(base, overlay).convert("RGB")
+
+
+def prepare_story_image(src_path, text=None):
+    """Keep original if ~9:16 (else pad to 1080x1920), and optionally draw text."""
+    clean_text = (text or "").strip()
     with Image.open(src_path) as raw:
         img = ImageOps.exif_transpose(raw).convert("RGB")
         ratio = img.width / img.height
 
         if abs(ratio - (9 / 16)) <= 0.03:
-            return src_path, False
+            if not clean_text:
+                return src_path, False
+            canvas = _draw_story_text_overlay(img, clean_text)
+            return _save_temp_jpeg(canvas), True
 
         canvas = _render_padded_canvas(img, (1080, 1920))
+        if clean_text:
+            canvas = _draw_story_text_overlay(canvas, clean_text)
         return _save_temp_jpeg(canvas), True
 
 
@@ -659,11 +1062,30 @@ def publish_facebook_story(photo_path):
     return publish_story(story_photo_id)
 
 
-def _build_options_keyboard(batch_id, options):
+def _build_options_keyboard(batch_id, options, has_caption=False):
     def mark(key):
         return "✅" if options[key] else "⬜️"
 
-    return InlineKeyboardMarkup([
+    text_label = (
+        "✏️ Modifier le texte"
+        if has_caption
+        else "✏️ Ajouter un texte"
+    )
+    text_row = [
+        InlineKeyboardButton(
+            text_label,
+            callback_data=f"pub:{batch_id}:caption",
+        )
+    ]
+    if has_caption:
+        text_row.append(
+            InlineKeyboardButton(
+                "🗑 Effacer texte",
+                callback_data=f"pub:{batch_id}:clear_caption",
+            )
+        )
+
+    rows = [
         [
             InlineKeyboardButton(
                 f"{mark('feed')} Feed",
@@ -684,20 +1106,62 @@ def _build_options_keyboard(batch_id, options):
                 callback_data=f"pub:{batch_id}:toggle:instagram",
             ),
         ],
-        [
+        text_row,
+    ]
+    if has_caption and options.get("story"):
+        rows.append([
             InlineKeyboardButton(
-                "🚀 Publier",
-                callback_data=f"pub:{batch_id}:go",
-            ),
-            InlineKeyboardButton(
-                "❌ Annuler",
-                callback_data=f"pub:{batch_id}:cancel",
-            ),
-        ],
+                f"{mark('story_text')} Afficher le texte sur la Story",
+                callback_data=f"pub:{batch_id}:toggle:story_text",
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            "🚀 Publier",
+            callback_data=f"pub:{batch_id}:go",
+        ),
+        InlineKeyboardButton(
+            "❌ Annuler",
+            callback_data=f"pub:{batch_id}:cancel",
+        ),
     ])
 
+    return InlineKeyboardMarkup(rows)
 
-def _format_options_prompt(count, options):
+
+def _is_video_message(message):
+    if message.video:
+        return True
+    if (
+        message.document
+        and (message.document.mime_type or "").startswith("video/")
+    ):
+        return True
+    return False
+
+
+def _format_media_label(messages):
+    video_count = sum(1 for m in messages if _is_video_message(m))
+    photo_count = len(messages) - video_count
+    if video_count and not photo_count:
+        return (
+            f"🎬 {video_count} vidéo(s) prête(s)"
+            if video_count > 1
+            else "🎬 1 vidéo prête"
+        )
+    if photo_count and not video_count:
+        return (
+            f"📸 {photo_count} photo(s) prête(s)"
+            if photo_count > 1
+            else "📸 1 photo prête"
+        )
+    return (
+        f"📸🎬 {len(messages)} média(s) prêt(s) "
+        f"({photo_count} photo(s), {video_count} vidéo(s))"
+    )
+
+
+def _format_options_prompt(messages_or_count, options, caption=None):
     formats = []
     if options["feed"]:
         formats.append("Feed")
@@ -710,41 +1174,83 @@ def _format_options_prompt(count, options):
     if options["instagram"]:
         platforms.append("Instagram")
 
-    photo_label = f"{count} photo(s)" if count > 1 else "1 photo"
+    if isinstance(messages_or_count, list):
+        media_line = _format_media_label(messages_or_count)
+    else:
+        count = messages_or_count
+        media_line = f"📸 {count} photo(s) prête(s)" if count > 1 else "📸 1 photo prête"
+
+    if caption:
+        preview = caption if len(caption) <= 300 else f"{caption[:300]}…"
+        if options.get("story"):
+            story_note = (
+                " (affiché en haut de la Story)"
+                if options.get("story_text", True)
+                else " (Feed uniquement)"
+            )
+        else:
+            story_note = ""
+        caption_line = f"📝 Texte{story_note} : {preview}"
+    else:
+        caption_line = (
+            "📝 Texte : Aucun (envoie un message texte pour en ajouter)"
+        )
+
     return (
-        f"📸 {photo_label} prête(s) à publier.\n\n"
+        f"{media_line} à publier.\n\n"
         f"Format : {', '.join(formats) if formats else 'Aucun'}\n"
-        f"Réseaux : {', '.join(platforms) if platforms else 'Aucun'}\n\n"
+        f"Réseaux : {', '.join(platforms) if platforms else 'Aucun'}\n"
+        f"{caption_line}\n\n"
         "Coche tes choix puis appuie sur 🚀 Publier :"
     )
 
 
-async def _download_and_prepare_item(message, context, need_feed, need_story, need_ig):
-    """Download one Telegram photo/document and prepare selected formats."""
-    file_id = (
-        message.photo[-1].file_id
-        if message.photo
-        else message.document.file_id
-    )
+async def _download_and_prepare_item(
+    message,
+    context,
+    need_feed,
+    need_story,
+    need_ig,
+    story_text=None,
+):
+    """Download one Telegram photo/video/document and prepare selected formats."""
+    is_video = _is_video_message(message)
+    if message.photo:
+        file_id = message.photo[-1].file_id
+    elif message.video:
+        file_id = message.video.file_id
+    else:
+        file_id = message.document.file_id
 
     telegram_file = await context.bot.get_file(file_id)
 
     if telegram_file.file_path.startswith("http"):
-        telegram_image_url = telegram_file.file_path
+        telegram_media_url = telegram_file.file_path
     else:
-        telegram_image_url = (
+        telegram_media_url = (
             f"https://api.telegram.org/file/"
             f"bot{TELEGRAM_TOKEN}/"
             f"{telegram_file.file_path.lstrip('/')}"
         )
 
+    suffix = ".mp4" if is_video else ".jpg"
     with tempfile.NamedTemporaryFile(
-        suffix=".jpg",
+        suffix=suffix,
         delete=False
     ) as temp_file:
-        photo_path = temp_file.name
+        media_path = temp_file.name
 
-    await telegram_file.download_to_drive(custom_path=photo_path)
+    await telegram_file.download_to_drive(custom_path=media_path)
+
+    if is_video:
+        return {
+            "is_video": True,
+            "photo_path": media_path,
+            "feed_path": media_path if need_feed else None,
+            "story_path": media_path if need_story else None,
+            "ig_feed_url": telegram_media_url if (need_feed and need_ig) else None,
+            "ig_story_url": telegram_media_url if (need_story and need_ig) else None,
+        }
 
     feed_path = None
     story_path = None
@@ -754,7 +1260,7 @@ async def _download_and_prepare_item(message, context, need_feed, need_story, ne
     if need_feed:
         feed_path, feed_modified = await asyncio.to_thread(
             prepare_feed_image,
-            photo_path
+            media_path
         )
         if need_ig:
             if feed_modified:
@@ -763,12 +1269,13 @@ async def _download_and_prepare_item(message, context, need_feed, need_story, ne
                     feed_path
                 )
             else:
-                ig_feed_url = telegram_image_url
+                ig_feed_url = telegram_media_url
 
     if need_story:
         story_path, story_modified = await asyncio.to_thread(
             prepare_story_image,
-            photo_path
+            media_path,
+            story_text,
         )
         if need_ig:
             if story_modified:
@@ -777,10 +1284,11 @@ async def _download_and_prepare_item(message, context, need_feed, need_story, ne
                     story_path
                 )
             else:
-                ig_story_url = telegram_image_url
+                ig_story_url = telegram_media_url
 
     return {
-        "photo_path": photo_path,
+        "is_video": False,
+        "photo_path": media_path,
         "feed_path": feed_path,
         "story_path": story_path,
         "ig_feed_url": ig_feed_url,
@@ -801,6 +1309,7 @@ async def _schedule_quota_retry(
     options,
     pending_labels,
     retry_attempt,
+    caption=None,
 ):
     """Wait progressively and retry remaining targets once Meta quota recovers."""
     retry_id = uuid.uuid4().hex[:10]
@@ -844,6 +1353,7 @@ async def _schedule_quota_retry(
                     options,
                     pending_labels,
                     retry_attempt + 1,
+                    caption=caption,
                 )
                 return
 
@@ -857,6 +1367,7 @@ async def _schedule_quota_retry(
                 options,
                 only_labels=set(pending_labels),
                 retry_attempt=retry_attempt + 1,
+                caption=caption,
             )
         except asyncio.CancelledError:
             logger.info("Scheduled retry %s cancelled", retry_id)
@@ -873,6 +1384,7 @@ async def _process_photo_batch(
     options,
     only_labels=None,
     retry_attempt=0,
+    caption=None,
 ):
     """Publish 1 photo or an album sequentially with pacing and quota recovery."""
     items = []
@@ -886,69 +1398,135 @@ async def _process_photo_batch(
             need_ig = options["instagram"]
 
             await status.edit_text(
-                f"📥 Préparation de {count} photo(s)..."
+                f"📥 Préparation de {count} média(s)..."
+            )
+
+            if caption is None:
+                caption = next(
+                    (m.caption for m in messages if m.caption),
+                    None
+                )
+
+            story_text = (
+                caption
+                if (caption and options.get("story_text", True))
+                else None
             )
 
             items = []
             for m in messages:
                 items.append(
                     await _download_and_prepare_item(
-                        m, context, need_feed, need_story, need_ig
+                        m,
+                        context,
+                        need_feed,
+                        need_story,
+                        need_ig,
+                        story_text=story_text,
                     )
                 )
 
-            caption = next(
-                (m.caption for m in messages if m.caption),
-                None
-            )
-
             targets = []
+            photo_items = [it for it in items if not it["is_video"]]
+            video_items = [it for it in items if it["is_video"]]
 
             if need_fb and need_feed:
                 if count == 1:
-                    targets.append((
-                        "📘 FB Feed",
-                        publish_feed,
-                        (items[0]["feed_path"], caption),
-                    ))
-                else:
-                    feed_paths = [it["feed_path"] for it in items]
+                    if items[0]["is_video"]:
+                        targets.append((
+                            "📘 FB Feed (Vidéo)",
+                            publish_feed_video,
+                            (items[0]["feed_path"], caption),
+                        ))
+                    else:
+                        targets.append((
+                            "📘 FB Feed",
+                            publish_feed,
+                            (items[0]["feed_path"], caption),
+                        ))
+                elif not video_items:
+                    feed_paths = [it["feed_path"] for it in photo_items]
                     targets.append((
                         "📘 FB Feed (Album)",
                         _publish_fb_album_from_paths,
                         (feed_paths, caption),
                     ))
+                else:
+                    if len(photo_items) == 1:
+                        targets.append((
+                            "📘 FB Feed (Photo)",
+                            publish_feed,
+                            (photo_items[0]["feed_path"], caption),
+                        ))
+                    elif len(photo_items) > 1:
+                        feed_paths = [it["feed_path"] for it in photo_items]
+                        targets.append((
+                            "📘 FB Feed (Album)",
+                            _publish_fb_album_from_paths,
+                            (feed_paths, caption),
+                        ))
+                    for v_idx, v_it in enumerate(video_items, start=1):
+                        v_suffix = f" {v_idx}/{len(video_items)}" if len(video_items) > 1 else ""
+                        targets.append((
+                            f"📘 FB Feed (Vidéo{v_suffix})",
+                            publish_feed_video,
+                            (v_it["feed_path"], caption),
+                        ))
 
             if need_ig and need_feed:
                 if count == 1:
-                    targets.append((
-                        "📸 IG Feed",
-                        publish_instagram_feed,
-                        (items[0]["ig_feed_url"], caption),
-                    ))
+                    if items[0]["is_video"]:
+                        targets.append((
+                            "📸 IG Feed (Reel)",
+                            publish_instagram_video_feed,
+                            (items[0]["ig_feed_url"], caption),
+                        ))
+                    else:
+                        targets.append((
+                            "📸 IG Feed",
+                            publish_instagram_feed,
+                            (items[0]["ig_feed_url"], caption),
+                        ))
                 else:
-                    ig_feed_urls = [it["ig_feed_url"] for it in items]
+                    ig_feed_items = [
+                        (it["ig_feed_url"], it["is_video"])
+                        for it in items
+                    ]
                     targets.append((
                         "📸 IG Feed (Carrousel)",
                         publish_instagram_carousel,
-                        (ig_feed_urls, caption),
+                        (ig_feed_items, caption),
                     ))
 
             if need_story:
                 for idx, it in enumerate(items, start=1):
                     suffix = f" {idx}/{count}" if count > 1 else ""
                     if need_fb:
-                        targets.append((
-                            f"📱 FB Story{suffix}",
-                            publish_facebook_story,
-                            (it["story_path"],),
-                        ))
+                        if it["is_video"]:
+                            targets.append((
+                                f"📱 FB Story (Vidéo){suffix}",
+                                publish_facebook_video_story,
+                                (it["story_path"],),
+                            ))
+                        else:
+                            targets.append((
+                                f"📱 FB Story{suffix}",
+                                publish_facebook_story,
+                                (it["story_path"],),
+                            ))
                     if need_ig:
-                        targets.append((
-                            f"📲 IG Story{suffix}",
-                            publish_instagram_story,
-                            (it["ig_story_url"],),
-                        ))
+                        if it["is_video"]:
+                            targets.append((
+                                f"📲 IG Story (Vidéo){suffix}",
+                                publish_instagram_video_story,
+                                (it["ig_story_url"],),
+                            ))
+                        else:
+                            targets.append((
+                                f"📲 IG Story{suffix}",
+                                publish_instagram_story,
+                                (it["ig_story_url"],),
+                            ))
 
             if only_labels is not None:
                 targets = [t for t in targets if t[0] in only_labels]
@@ -1019,6 +1597,7 @@ async def _process_photo_batch(
                     options,
                     rate_limited_remaining,
                     retry_attempt,
+                    caption=caption,
                 )
 
     except Exception as exc:
@@ -1041,24 +1620,41 @@ async def _process_photo_batch(
                 os.remove(path)
 
 
+def _clear_active_caption_batch(chat_id, batch_id):
+    if _active_caption_batch.get(chat_id) == batch_id:
+        _active_caption_batch.pop(chat_id, None)
+
+
 async def _prompt_publish_options(messages):
-    """Send checkbox keyboard to let user choose Feed/Story and FB/IG."""
+    """Send checkbox keyboard to let user choose Feed/Story, FB/IG, and caption."""
     batch_id = uuid.uuid4().hex[:10]
+    chat_id = str(messages[0].chat_id)
+    initial_caption = next(
+        (m.caption for m in messages if m.caption),
+        None
+    )
     options = {
         "feed": True,
         "story": True,
         "facebook": True,
         "instagram": True,
+        "story_text": True,
     }
+    prompt_msg = await messages[0].reply_text(
+        _format_options_prompt(messages, options, initial_caption),
+        reply_markup=_build_options_keyboard(
+            batch_id, options, has_caption=bool(initial_caption)
+        ),
+    )
+
     _pending_batches[batch_id] = {
         "messages": messages,
         "options": options,
+        "caption": initial_caption,
+        "prompt_message": prompt_msg,
+        "chat_id": chat_id,
     }
-
-    await messages[0].reply_text(
-        _format_options_prompt(len(messages), options),
-        reply_markup=_build_options_keyboard(batch_id, options),
-    )
+    _active_caption_batch[chat_id] = batch_id
 
 
 async def _flush_media_group(group_id):
@@ -1085,7 +1681,11 @@ async def handle_photo(
 
     message = update.message
 
-    if not message or (not message.photo and not message.document):
+    if not message or (
+        not message.photo
+        and not message.video
+        and not message.document
+    ):
         return
 
     group_id = message.media_group_id
@@ -1146,6 +1746,8 @@ async def handle_publish_callback(
 
     options = batch["options"]
     messages = batch["messages"]
+    caption = batch.get("caption")
+    chat_id = batch.get("chat_id")
 
     if action == "toggle" and len(parts) == 4:
         key = parts[3]
@@ -1153,13 +1755,37 @@ async def handle_publish_callback(
             options[key] = not options[key]
         await query.answer()
         await query.edit_message_text(
-            _format_options_prompt(len(messages), options),
-            reply_markup=_build_options_keyboard(batch_id, options),
+            _format_options_prompt(messages, options, caption),
+            reply_markup=_build_options_keyboard(
+                batch_id, options, has_caption=bool(caption)
+            ),
+        )
+        return
+
+    if action == "caption":
+        if chat_id:
+            _active_caption_batch[chat_id] = batch_id
+        await query.answer("Envoie maintenant ton texte dans le chat.")
+        await query.message.reply_text(
+            "✏️ Envoie maintenant le texte (légende) pour Facebook et Instagram :"
+        )
+        return
+
+    if action == "clear_caption":
+        batch["caption"] = None
+        await query.answer("Texte effacé")
+        await query.edit_message_text(
+            _format_options_prompt(messages, options, None),
+            reply_markup=_build_options_keyboard(
+                batch_id, options, has_caption=False
+            ),
         )
         return
 
     if action == "cancel":
         _pending_batches.pop(batch_id, None)
+        if chat_id:
+            _clear_active_caption_batch(chat_id, batch_id)
         await query.answer("Annulé")
         await query.edit_message_text("❌ Publication annulée.")
         return
@@ -1179,8 +1805,74 @@ async def handle_publish_callback(
             return
 
         _pending_batches.pop(batch_id, None)
+        if chat_id:
+            _clear_active_caption_batch(chat_id, batch_id)
         await query.answer("Publication lancée !")
-        await _process_photo_batch(messages, context, query.message, options)
+        await _process_photo_batch(
+            messages,
+            context,
+            query.message,
+            options,
+            caption=caption,
+        )
+
+
+# ==================================================
+# TEXT CAPTION HANDLER
+# ==================================================
+
+async def handle_text(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not is_authorized(update):
+        return
+
+    message = update.message
+    if not message or not message.text:
+        return
+
+    chat_id = str(update.effective_chat.id)
+    batch_id = _active_caption_batch.get(chat_id)
+    batch = _pending_batches.get(batch_id) if batch_id else None
+
+    if not batch:
+        await message.reply_text(
+            "📷 Envoie d'abord une photo ou une vidéo (avec ou sans texte) "
+            "pour publier sur Facebook et Instagram."
+        )
+        return
+
+    new_caption = message.text.strip()
+    if not new_caption:
+        await message.reply_text("✏️ Envoie un texte non vide.")
+        return
+
+    batch["caption"] = new_caption
+    options = batch["options"]
+    messages = batch["messages"]
+    prompt_msg = batch.get("prompt_message")
+
+    try:
+        if prompt_msg:
+            await prompt_msg.edit_text(
+                _format_options_prompt(messages, options, new_caption),
+                reply_markup=_build_options_keyboard(
+                    batch_id, options, has_caption=True
+                ),
+            )
+        await message.reply_text(
+            "✅ Texte enregistré pour Facebook et Instagram !\n"
+            "Appuie sur 🚀 Publier quand tu es prêt."
+        )
+    except Exception as exc:
+        logger.warning("Failed to update prompt with caption: %s", exc)
+        await message.reply_text(
+            _format_options_prompt(messages, options, new_caption),
+            reply_markup=_build_options_keyboard(
+                batch_id, options, has_caption=True
+            ),
+        )
 
 
 # ==================================================
@@ -1196,8 +1888,45 @@ async def handle_unsupported(
         return
 
     await update.message.reply_text(
-        "📷 Envoie une photo pour publier sur Facebook."
+        "📷 Envoie une photo ou une vidéo pour publier sur Facebook et Instagram."
     )
+
+
+# ==================================================
+# HEALTH CHECK SERVER (RENDER / CLOUD HOSTING)
+# ==================================================
+
+class _HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path in ("/", "/health", "/healthz"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def log_message(self, format, *args):
+        return
+
+
+def _start_health_server():
+    """Start minimal HTTP server when PORT is set (required on Render free tier)."""
+    port_raw = os.getenv("PORT")
+    if not port_raw:
+        return None
+    try:
+        port = int(port_raw)
+    except ValueError:
+        logger.warning("Invalid PORT value: %s", port_raw)
+        return None
+
+    server = ThreadingHTTPServer(("0.0.0.0", port), _HealthHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    logger.info("Health check server listening on 0.0.0.0:%s", port)
+    return server
 
 
 # ==================================================
@@ -1207,6 +1936,7 @@ async def handle_unsupported(
 def main():
 
     validate_config()
+    _start_health_server()
 
     application = (
         Application.builder()
@@ -1232,8 +1962,18 @@ def main():
 
     application.add_handler(
         MessageHandler(
-            filters.PHOTO | filters.Document.IMAGE,
+            filters.PHOTO
+            | filters.Document.IMAGE
+            | filters.VIDEO
+            | filters.Document.VIDEO,
             handle_photo
+        )
+    )
+
+    application.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            handle_text
         )
     )
 

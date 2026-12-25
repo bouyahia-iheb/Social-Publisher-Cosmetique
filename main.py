@@ -54,6 +54,15 @@ GRAPH_URL = (
     f"https://graph.facebook.com/{GRAPH_API_VERSION}"
 )
 
+TIKTOK_CLIENT_KEY = os.getenv("TIKTOK_CLIENT_KEY")
+TIKTOK_CLIENT_SECRET = os.getenv("TIKTOK_CLIENT_SECRET")
+TIKTOK_REFRESH_TOKEN = os.getenv("TIKTOK_REFRESH_TOKEN")
+TIKTOK_ACCESS_TOKEN = os.getenv("TIKTOK_ACCESS_TOKEN")
+TIKTOK_PRIVACY_LEVEL = os.getenv("TIKTOK_PRIVACY_LEVEL", "SELF_ONLY")
+TIKTOK_POST_MODE = os.getenv("TIKTOK_POST_MODE", "direct").lower()
+
+TIKTOK_API_URL = "https://open.tiktokapis.com/v2"
+
 TIMEOUT = 60
 
 logging.basicConfig(
@@ -679,6 +688,211 @@ def publish_instagram_carousel(media_items, caption=None):
 
 
 # ==================================================
+# TIKTOK CONTENT POSTING API (V2)
+# ==================================================
+
+_tiktok_lock = threading.Lock()
+_tiktok_token_state = {
+    "access_token": TIKTOK_ACCESS_TOKEN,
+    "refresh_token": TIKTOK_REFRESH_TOKEN,
+    "expires_at": 0.0,
+}
+
+
+def is_tiktok_configured():
+    return bool(
+        TIKTOK_ACCESS_TOKEN
+        or (TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET and TIKTOK_REFRESH_TOKEN)
+    )
+
+
+def _refresh_tiktok_token():
+    """Exchange TIKTOK_REFRESH_TOKEN for a fresh 24h access_token."""
+    refresh_tok = _tiktok_token_state["refresh_token"] or TIKTOK_REFRESH_TOKEN
+    if not (TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET and refresh_tok):
+        raise RuntimeError(
+            "Configuration TikTok incomplète : TIKTOK_CLIENT_KEY, "
+            "TIKTOK_CLIENT_SECRET et TIKTOK_REFRESH_TOKEN requis."
+        )
+
+    resp = requests.post(
+        f"{TIKTOK_API_URL}/oauth/token/",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        data={
+            "client_key": TIKTOK_CLIENT_KEY,
+            "client_secret": TIKTOK_CLIENT_SECRET,
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_tok,
+        },
+        timeout=TIMEOUT,
+    )
+    try:
+        payload = resp.json()
+    except ValueError:
+        raise RuntimeError(
+            f"Réponse TikTok OAuth invalide : HTTP {resp.status_code} {resp.text[:500]}"
+        )
+
+    if not resp.ok or "access_token" not in payload:
+        raise RuntimeError(
+            f"Échec refresh token TikTok : {json.dumps(payload, ensure_ascii=False)}"
+        )
+
+    _tiktok_token_state["access_token"] = payload["access_token"]
+    expires_in = int(payload.get("expires_in", 86400))
+    _tiktok_token_state["expires_at"] = time.monotonic() + max(60, expires_in - 120)
+    if payload.get("refresh_token") and payload["refresh_token"] != refresh_tok:
+        _tiktok_token_state["refresh_token"] = payload["refresh_token"]
+        logger.info("TikTok refresh_token rotated by API")
+
+    return _tiktok_token_state["access_token"]
+
+
+def _get_tiktok_access_token(force_refresh=False):
+    with _tiktok_lock:
+        tok = _tiktok_token_state["access_token"]
+        exp = _tiktok_token_state["expires_at"]
+        if (
+            not force_refresh
+            and tok
+            and (exp == 0.0 or time.monotonic() < exp)
+        ):
+            return tok
+        return _refresh_tiktok_token()
+
+
+def _tiktok_post(endpoint, json_body):
+    """POST to TikTok v2 API with automatic token refresh on 401."""
+    for attempt in range(2):
+        token = _get_tiktok_access_token(force_refresh=(attempt == 1))
+        resp = requests.post(
+            f"{TIKTOK_API_URL}/{endpoint.lstrip('/')}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json; charset=UTF-8",
+            },
+            json=json_body,
+            timeout=TIMEOUT,
+        )
+        if resp.status_code == 401 and attempt == 0 and TIKTOK_REFRESH_TOKEN:
+            continue
+        try:
+            result = resp.json()
+        except ValueError:
+            raise RuntimeError(
+                f"Réponse TikTok invalide : HTTP {resp.status_code} {resp.text[:500]}"
+            )
+        err = result.get("error") or {}
+        if not resp.ok or (err.get("code") and err.get("code") != "ok"):
+            raise RuntimeError(
+                f"TikTok API error ({err.get('code')}): {err.get('message') or result}"
+            )
+        return result.get("data") or {}
+    raise RuntimeError("TikTok authentication failed")
+
+
+def _wait_tiktok_publish(publish_id, max_attempts=30, delay=3):
+    """Poll TikTok publish status until completion or failure."""
+    for _ in range(max_attempts):
+        data = _tiktok_post(
+            "post/publish/status/fetch/",
+            {"publish_id": publish_id},
+        )
+        status = data.get("status")
+        if status in ("PUBLISH_COMPLETE", "SEND_TO_USER_INBOX"):
+            return status
+        if status == "FAILED":
+            raise RuntimeError(
+                f"TikTok publish failed ({publish_id}): {data.get('fail_reason') or data}"
+            )
+        time.sleep(delay)
+    raise RuntimeError(f"TikTok publish {publish_id} timed out")
+
+
+def publish_tiktok_video(video_path, caption=None):
+    """Upload and publish a video to TikTok via Content Posting API v2."""
+    file_size = os.path.getsize(video_path)
+    endpoint = (
+        "post/publish/inbox/video/init/"
+        if TIKTOK_POST_MODE == "inbox"
+        else "post/publish/video/init/"
+    )
+    body = {
+        "source_info": {
+            "source": "FILE_UPLOAD",
+            "video_size": file_size,
+            "chunk_size": file_size,
+            "total_chunk_count": 1,
+        }
+    }
+    if TIKTOK_POST_MODE != "inbox":
+        body["post_info"] = {
+            "title": (caption or "")[:2200],
+            "privacy_level": TIKTOK_PRIVACY_LEVEL,
+            "disable_duet": False,
+            "disable_comment": False,
+            "disable_stitch": False,
+        }
+
+    init_data = _tiktok_post(endpoint, body)
+    publish_id = init_data.get("publish_id")
+    upload_url = init_data.get("upload_url")
+    if not publish_id or not upload_url:
+        raise RuntimeError(f"TikTok video init incomplet : {init_data}")
+
+    with open(video_path, "rb") as video:
+        put_resp = requests.put(
+            upload_url,
+            headers={
+                "Content-Type": "video/mp4",
+                "Content-Length": str(file_size),
+                "Content-Range": f"bytes 0-{file_size - 1}/{file_size}",
+            },
+            data=video,
+            timeout=max(TIMEOUT, 180),
+        )
+    if not put_resp.ok:
+        raise RuntimeError(
+            f"TikTok video upload échoué : HTTP {put_resp.status_code} {put_resp.text[:500]}"
+        )
+
+    final_status = _wait_tiktok_publish(publish_id)
+    logger.info("TikTok Video published (%s): %s", final_status, publish_id)
+    return f"{publish_id} ({final_status})"
+
+
+def publish_tiktok_photos(photo_urls, caption=None):
+    """Publish 1 or more photos to TikTok Photo Mode via PULL_FROM_URL."""
+    post_mode = "MEDIA_UPLOAD" if TIKTOK_POST_MODE == "inbox" else "DIRECT_POST"
+    text = (caption or "").strip()
+    body = {
+        "post_info": {
+            "title": text[:90],
+            "description": text[:4000],
+            "privacy_level": TIKTOK_PRIVACY_LEVEL,
+            "disable_comment": False,
+            "auto_add_music": True,
+        },
+        "source_info": {
+            "source": "PULL_FROM_URL",
+            "photo_cover_index": 0,
+            "photo_images": photo_urls[:35],
+        },
+        "post_mode": post_mode,
+        "media_type": "PHOTO",
+    }
+
+    init_data = _tiktok_post("post/publish/content/init/", body)
+    publish_id = init_data.get("publish_id")
+    if not publish_id:
+        raise RuntimeError(f"TikTok photo init incomplet : {init_data}")
+
+    final_status = _wait_tiktok_publish(publish_id)
+    logger.info("TikTok Photos published (%s): %s", final_status, publish_id)
+    return f"{publish_id} ({final_status})"
+
+
+# ==================================================
 # TELEGRAM AUTHORIZATION
 # ==================================================
 
@@ -708,10 +922,9 @@ async def start(
     await update.message.reply_text(
         "🚀 Social Publisher V1 actif !\n\n"
         "Envoie une ou plusieurs photos ou vidéos pour publier sur :\n"
-        "📘 Facebook Feed\n"
-        "📱 Facebook Story\n"
-        "📸 Instagram Feed\n"
-        "📲 Instagram Story\n\n"
+        "📘 Facebook (Feed & Story)\n"
+        "📸 Instagram (Feed & Story)\n"
+        "🎵 TikTok (Vidéo & Photos)\n\n"
         "📝 Tu peux ajouter un texte en légende du média "
         "ou l'envoyer par message juste après."
     )
@@ -1105,6 +1318,10 @@ def _build_options_keyboard(batch_id, options, has_caption=False):
                 f"{mark('instagram')} Instagram",
                 callback_data=f"pub:{batch_id}:toggle:instagram",
             ),
+            InlineKeyboardButton(
+                f"{mark('tiktok')} TikTok",
+                callback_data=f"pub:{batch_id}:toggle:tiktok",
+            ),
         ],
         text_row,
     ]
@@ -1173,6 +1390,8 @@ def _format_options_prompt(messages_or_count, options, caption=None):
         platforms.append("Facebook")
     if options["instagram"]:
         platforms.append("Instagram")
+    if options.get("tiktok"):
+        platforms.append("TikTok")
 
     if isinstance(messages_or_count, list):
         media_line = _format_media_label(messages_or_count)
@@ -1396,6 +1615,7 @@ async def _process_photo_batch(
             need_story = options["story"]
             need_fb = options["facebook"]
             need_ig = options["instagram"]
+            need_tt = options.get("tiktok", False)
 
             await status.edit_text(
                 f"📥 Préparation de {count} média(s)..."
@@ -1421,7 +1641,7 @@ async def _process_photo_batch(
                         context,
                         need_feed,
                         need_story,
-                        need_ig,
+                        need_ig or need_tt,
                         story_text=story_text,
                     )
                 )
@@ -1496,6 +1716,31 @@ async def _process_photo_batch(
                         "📸 IG Feed (Carrousel)",
                         publish_instagram_carousel,
                         (ig_feed_items, caption),
+                    ))
+
+            if need_tt and need_feed:
+                if photo_items:
+                    tt_photo_urls = [it["ig_feed_url"] for it in photo_items]
+                    tt_label = (
+                        "🎵 TikTok (Photos)"
+                        if len(tt_photo_urls) > 1
+                        else "🎵 TikTok (Photo)"
+                    )
+                    targets.append((
+                        tt_label,
+                        publish_tiktok_photos,
+                        (tt_photo_urls, caption),
+                    ))
+                for v_idx, v_it in enumerate(video_items, start=1):
+                    v_suffix = (
+                        f" {v_idx}/{len(video_items)}"
+                        if len(video_items) > 1
+                        else ""
+                    )
+                    targets.append((
+                        f"🎵 TikTok (Vidéo{v_suffix})",
+                        publish_tiktok_video,
+                        (v_it["feed_path"], caption),
                     ))
 
             if need_story:
@@ -1638,6 +1883,7 @@ async def _prompt_publish_options(messages):
         "story": True,
         "facebook": True,
         "instagram": True,
+        "tiktok": is_tiktok_configured(),
         "story_text": True,
     }
     prompt_msg = await messages[0].reply_text(
@@ -1751,6 +1997,13 @@ async def handle_publish_callback(
 
     if action == "toggle" and len(parts) == 4:
         key = parts[3]
+        if key == "tiktok" and not options.get("tiktok") and not is_tiktok_configured():
+            await query.answer(
+                "Configure TIKTOK_CLIENT_KEY, TIKTOK_CLIENT_SECRET et "
+                "TIKTOK_REFRESH_TOKEN dans .env / Render.",
+                show_alert=True,
+            )
+            return
         if key in options:
             options[key] = not options[key]
         await query.answer()
@@ -1797,9 +2050,13 @@ async def handle_publish_callback(
                 show_alert=True,
             )
             return
-        if not (options["facebook"] or options["instagram"]):
+        if not (
+            options["facebook"]
+            or options["instagram"]
+            or options.get("tiktok")
+        ):
             await query.answer(
-                "Sélectionne au moins Facebook ou Instagram !",
+                "Sélectionne au moins Facebook, Instagram ou TikTok !",
                 show_alert=True,
             )
             return

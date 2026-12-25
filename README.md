@@ -130,6 +130,10 @@ caffeinate -i ./venv/bin/python main.py
   - **Instagram API** : maximum `100` publications sur 24h glissantes (`GET /{ig_id}/content_publishing_limit?fields=config,quota_usage`).
   - **Facebook App** : limite horaire visible dans `x-app-usage` ou le Dashboard Meta (*Rate Limiting*).
 
+- `TIKTOK_CLIENT_KEY`, `TIKTOK_CLIENT_SECRET`, `TIKTOK_REFRESH_TOKEN` *(optionnel)* : identifiants TikTok Content Posting API v2.
+- `TIKTOK_PRIVACY_LEVEL` : `SELF_ONLY` (par défaut pour une app non auditée / Sandbox) ou `PUBLIC_TO_EVERYONE` (une fois l’app validée par TikTok).
+- `TIKTOK_POST_MODE` : `direct` (publication directe) ou `inbox` (envoi dans les brouillons TikTok).
+
 ---
 
 ## 5. Déploiement gratuit sur Render (Docker)

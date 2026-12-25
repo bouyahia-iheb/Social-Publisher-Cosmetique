@@ -1,4 +1,5 @@
 
+import html
 import os
 import re
 import sys
@@ -11,6 +12,7 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 from dotenv import load_dotenv
@@ -701,8 +703,13 @@ _tiktok_token_state = {
 
 def is_tiktok_configured():
     return bool(
-        TIKTOK_ACCESS_TOKEN
-        or (TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET and TIKTOK_REFRESH_TOKEN)
+        _tiktok_token_state.get("access_token")
+        or (
+            TIKTOK_CLIENT_KEY
+            and TIKTOK_CLIENT_SECRET
+            and (_tiktok_token_state.get("refresh_token") or TIKTOK_REFRESH_TOKEN)
+        )
+        or TIKTOK_ACCESS_TOKEN
     )
 
 
@@ -2154,13 +2161,103 @@ async def handle_unsupported(
 # ==================================================
 
 class _HealthHandler(BaseHTTPRequestHandler):
+    def _send_html(self, status_code, body_html):
+        data = body_html.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _redirect_uri(self):
+        explicit = os.getenv("TIKTOK_REDIRECT_URI")
+        if explicit:
+            return explicit
+        host = self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "127.0.0.1"
+        proto = self.headers.get("X-Forwarded-Proto") or ("http" if "127.0.0.1" in host or "localhost" in host else "https")
+        return f"{proto}://{host}/tiktok/callback"
+
     def do_GET(self):
-        if self.path in ("/", "/health", "/healthz"):
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path in ("/", "/health", "/healthz"):
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
             self.wfile.write(b"ok")
             return
+
+        if path == "/tiktok/login":
+            if not TIKTOK_CLIENT_KEY:
+                self._send_html(500, "<h3>TIKTOK_CLIENT_KEY manquant dans Render/Environment.</h3>")
+                return
+            query = urlencode({
+                "client_key": TIKTOK_CLIENT_KEY,
+                "scope": "user.info.basic,video.publish,video.upload",
+                "response_type": "code",
+                "redirect_uri": self._redirect_uri(),
+                "state": uuid.uuid4().hex[:12],
+            })
+            self.send_response(302)
+            self.send_header("Location", f"https://www.tiktok.com/v2/auth/authorize/?{query}")
+            self.end_headers()
+            return
+
+        if path == "/tiktok/callback":
+            params = parse_qs(parsed.query)
+            if "error" in params:
+                err = html.escape(params.get("error_description", params["error"])[0])
+                self._send_html(400, f"<h3>Erreur TikTok :</h3><pre>{err}</pre>")
+                return
+            code = (params.get("code") or [None])[0]
+            if not code:
+                self._send_html(400, "<h3>Paramètre code manquant.</h3>")
+                return
+            if not (TIKTOK_CLIENT_KEY and TIKTOK_CLIENT_SECRET):
+                self._send_html(500, "<h3>TIKTOK_CLIENT_KEY ou TIKTOK_CLIENT_SECRET manquant.</h3>")
+                return
+
+            resp = requests.post(
+                f"{TIKTOK_API_URL}/oauth/token/",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                data={
+                    "client_key": TIKTOK_CLIENT_KEY,
+                    "client_secret": TIKTOK_CLIENT_SECRET,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": self._redirect_uri(),
+                },
+                timeout=TIMEOUT,
+            )
+            try:
+                payload = resp.json()
+            except ValueError:
+                self._send_html(500, f"<pre>Réponse invalide : {html.escape(resp.text[:500])}</pre>")
+                return
+
+            if not resp.ok or "access_token" not in payload:
+                self._send_html(400, f"<h3>Échec OAuth TikTok :</h3><pre>{html.escape(json.dumps(payload, indent=2, ensure_ascii=False))}</pre>")
+                return
+
+            with _tiktok_lock:
+                _tiktok_token_state["access_token"] = payload["access_token"]
+                _tiktok_token_state["expires_at"] = time.monotonic() + max(60, int(payload.get("expires_in", 86400)) - 120)
+                if payload.get("refresh_token"):
+                    _tiktok_token_state["refresh_token"] = payload["refresh_token"]
+
+            rt = html.escape(payload.get("refresh_token", ""))
+            at = html.escape(payload.get("access_token", ""))
+            self._send_html(
+                200,
+                "<h2>✅ Compte TikTok connecté !</h2>"
+                "<p>Copie cette variable dans <b>Render → Environment</b> pour qu'elle reste active après redémarrage :</p>"
+                f"<pre>TIKTOK_REFRESH_TOKEN={rt}</pre>"
+                "<p>Token temporaire (24h, déjà actif en mémoire maintenant) :</p>"
+                f"<pre>TIKTOK_ACCESS_TOKEN={at}</pre>"
+            )
+            return
+
         self.send_response(404)
         self.end_headers()
 

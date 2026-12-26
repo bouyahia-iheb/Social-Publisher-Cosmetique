@@ -2219,6 +2219,54 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"ok")
             return
 
+        if path == "/terms":
+            self._send_html(
+                200,
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                "<title>Terms of Service - Social Publisher iWeb</title></head>"
+                "<body style='font-family:sans-serif;max-width:760px;margin:40px auto;line-height:1.6'>"
+                "<h1>Terms of Service — Social Publisher iWeb</h1>"
+                "<p>Last updated: December 2026</p>"
+                "<p>Social Publisher iWeb is an internal social media management tool used by authorized "
+                "store administrators to publish product photos and videos to their connected Facebook, "
+                "Instagram, and TikTok accounts via a private Telegram bot.</p>"
+                "<h2>1. Authorized Use</h2>"
+                "<p>Only authorized account owners may connect their social media accounts via OAuth 2.0 "
+                "and publish content through the service. Users are solely responsible for ensuring that "
+                "uploaded media complies with TikTok, Meta, and applicable copyright laws.</p>"
+                "<h2>2. Third-Party Services</h2>"
+                "<p>This application integrates with TikTok APIs, Meta Graph API, and Telegram Bot API. "
+                "Use of those platforms remains subject to their respective terms of service.</p>"
+                "<h2>3. Availability</h2>"
+                "<p>The service is provided as-is without warranty of uninterrupted availability.</p>"
+                "</body></html>"
+            )
+            return
+
+        if path == "/privacy":
+            self._send_html(
+                200,
+                "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                "<title>Privacy Policy - Social Publisher iWeb</title></head>"
+                "<body style='font-family:sans-serif;max-width:760px;margin:40px auto;line-height:1.6'>"
+                "<h1>Privacy Policy — Social Publisher iWeb</h1>"
+                "<p>Last updated: December 2026</p>"
+                "<p>Social Publisher iWeb respects your privacy and handles account credentials strictly "
+                "to publish content requested by the authorized user.</p>"
+                "<h2>1. Data Collected</h2>"
+                "<p>When you authorize your TikTok account via Login Kit, we receive OAuth access and "
+                "refresh tokens scoped to <code>user.info.basic</code>, <code>video.publish</code>, and "
+                "<code>video.upload</code>. Media files sent via Telegram are processed temporarily in "
+                "memory/temporary storage and deleted immediately after publishing.</p>"
+                "<h2>2. How We Use Data</h2>"
+                "<p>Tokens and media are used exclusively to publish posts requested by the account owner. "
+                "We do not sell, rent, or share user data with third parties.</p>"
+                "<h2>3. Revoking Access</h2>"
+                "<p>You can revoke access at any time from your TikTok account security settings.</p>"
+                "</body></html>"
+            )
+            return
+
         if path.startswith("/media/") and path.endswith(".jpg"):
             token = path[len("/media/"):]
             with _tiktok_lock:

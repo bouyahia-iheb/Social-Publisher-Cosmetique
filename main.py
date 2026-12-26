@@ -62,6 +62,12 @@ TIKTOK_REFRESH_TOKEN = os.getenv("TIKTOK_REFRESH_TOKEN")
 TIKTOK_ACCESS_TOKEN = os.getenv("TIKTOK_ACCESS_TOKEN")
 TIKTOK_PRIVACY_LEVEL = os.getenv("TIKTOK_PRIVACY_LEVEL", "SELF_ONLY")
 TIKTOK_POST_MODE = os.getenv("TIKTOK_POST_MODE", "direct").lower()
+TIKTOK_SITE_VERIFICATION = os.getenv("TIKTOK_SITE_VERIFICATION", "").strip()
+PUBLIC_BASE_URL = (
+    os.getenv("PUBLIC_BASE_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or ""
+).rstrip("/")
 
 TIKTOK_API_URL = "https://open.tiktokapis.com/v2"
 
@@ -694,6 +700,7 @@ def publish_instagram_carousel(media_items, caption=None):
 # ==================================================
 
 _tiktok_lock = threading.Lock()
+_tiktok_hosted_photos = {}
 _tiktok_token_state = {
     "access_token": TIKTOK_ACCESS_TOKEN,
     "refresh_token": TIKTOK_REFRESH_TOKEN,
@@ -897,6 +904,29 @@ def publish_tiktok_photos(photo_urls, caption=None):
     final_status = _wait_tiktok_publish(publish_id)
     logger.info("TikTok Photos published (%s): %s", final_status, publish_id)
     return f"{publish_id} ({final_status})"
+
+
+def publish_tiktok_photos_from_paths(photo_paths, fallback_urls, caption=None):
+    """Host photos temporarily on PUBLIC_BASE_URL/media/ so TikTok PULL_FROM_URL passes domain verification."""
+    if not PUBLIC_BASE_URL:
+        return publish_tiktok_photos(fallback_urls, caption=caption)
+
+    tokens = []
+    urls = []
+    try:
+        for path in photo_paths[:35]:
+            token = f"{uuid.uuid4().hex}.jpg"
+            with open(path, "rb") as f:
+                data = f.read()
+            with _tiktok_lock:
+                _tiktok_hosted_photos[token] = data
+            tokens.append(token)
+            urls.append(f"{PUBLIC_BASE_URL}/media/{token}")
+        return publish_tiktok_photos(urls, caption=caption)
+    finally:
+        with _tiktok_lock:
+            for token in tokens:
+                _tiktok_hosted_photos.pop(token, None)
 
 
 # ==================================================
@@ -1727,16 +1757,17 @@ async def _process_photo_batch(
 
             if need_tt and need_feed:
                 if photo_items:
-                    tt_photo_urls = [it["ig_feed_url"] for it in photo_items]
+                    tt_photo_paths = [it["feed_path"] for it in photo_items]
+                    tt_fallback_urls = [it["ig_feed_url"] for it in photo_items]
                     tt_label = (
                         "🎵 TikTok (Photos)"
-                        if len(tt_photo_urls) > 1
+                        if len(tt_photo_paths) > 1
                         else "🎵 TikTok (Photo)"
                     )
                     targets.append((
                         tt_label,
-                        publish_tiktok_photos,
-                        (tt_photo_urls, caption),
+                        publish_tiktok_photos_from_paths,
+                        (tt_photo_paths, tt_fallback_urls, caption),
                     ))
                 for v_idx, v_it in enumerate(video_items, start=1):
                     v_suffix = (
@@ -2186,6 +2217,34 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.end_headers()
             self.wfile.write(b"ok")
+            return
+
+        if path.startswith("/media/") and path.endswith(".jpg"):
+            token = path[len("/media/"):]
+            with _tiktok_lock:
+                img_bytes = _tiktok_hosted_photos.get(token)
+            if not img_bytes:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(img_bytes)))
+            self.end_headers()
+            self.wfile.write(img_bytes)
+            return
+
+        if (
+            TIKTOK_SITE_VERIFICATION
+            and path.endswith(".txt")
+            and "tiktok" in path.lower()
+        ):
+            data = TIKTOK_SITE_VERIFICATION.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
             return
 
         if path == "/tiktok/login":
